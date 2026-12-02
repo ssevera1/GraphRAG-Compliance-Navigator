@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import queue
 import re
+import threading
 import time
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -147,25 +149,9 @@ class VectorStore:
         """
 
         def _call_with_timeout() -> list[float]:
-            # Not a `with` block: ThreadPoolExecutor.__exit__ calls
-            # shutdown(wait=True), which would block on this very future
-            # even after it has timed out. shutdown(wait=False) lets the
-            # worker thread finish (or stay stuck) in the background
-            # without blocking the caller.
-            pool = ThreadPoolExecutor(max_workers=1)
-            try:
-                future = pool.submit(self.embedder.embed_query, text)
-                try:
-                    return future.result(timeout=self.embed_timeout)
-                except FuturesTimeoutError as exc:
-                    # Before Python 3.11 this is not the builtin TimeoutError.
-                    # Re-raise the builtin so `except TimeoutError` works on
-                    # every supported version.
-                    raise TimeoutError(
-                        f"embedding timed out after {self.embed_timeout}s"
-                    ) from exc
-            finally:
-                pool.shutdown(wait=False)
+            return _run_with_timeout(
+                lambda: self.embedder.embed_query(text), self.embed_timeout
+            )
 
         return _retry_with_backoff(
             _call_with_timeout,
@@ -286,6 +272,36 @@ def _retry_with_backoff(
     )
 
 
+def _run_with_timeout(func: Callable[[], T], timeout: float) -> T:
+    """Run *func* in a background thread, bounded by *timeout* seconds.
+
+    Unlike submitting to a ``ThreadPoolExecutor`` and calling
+    ``shutdown(wait=False)``, the worker here is a daemon thread: if *func*
+    never returns, this call still returns on time and the leaked thread
+    does not block interpreter shutdown (``ThreadPoolExecutor`` workers are
+    non-daemon and are joined by an atexit hook, so a hung call made that
+    way hangs process exit too).  The thread itself still leaks and keeps
+    running until it finishes or the process exits - Python has no safe way
+    to cancel a running thread - but the caller is never blocked on it.
+    """
+    outcome: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=1)
+
+    def _target() -> None:
+        try:
+            outcome.put(("ok", func()))
+        except BaseException as exc:  # noqa: BLE001 - re-raised as-is below
+            outcome.put(("error", exc))
+
+    threading.Thread(target=_target, daemon=True).start()
+    try:
+        kind, value = outcome.get(timeout=timeout)
+    except queue.Empty:
+        raise TimeoutError(f"call timed out after {timeout}s") from None
+    if kind == "error":
+        raise value
+    return value
+
+
 # ── Hybrid search ────────────────────────────────────────────────────────────
 
 # Sentinel for "the iterable was empty", distinct from any record a graph
@@ -354,7 +370,6 @@ def hybrid_search(
     knowledge_graph: KnowledgeGraph,
     top_k: int = 5,
     graph_timeout: float = 20.0,
-    graph_max_retries: int = 1,
 ) -> HybridResult:
     """Run vector similarity and graph traversal **in parallel**.
 
@@ -369,9 +384,9 @@ def hybrid_search(
     top_k:
         Number of vector results to return.
     graph_timeout:
-        Timeout in seconds for each get_neighbours call. Defaults to 20.0.
-    graph_max_retries:
-        Maximum retries for get_neighbours calls. Defaults to 1.
+        Total time budget, in seconds, for collecting neighbours of every
+        extracted entity name - not a per-call timeout, so it does not grow
+        with the number of entities found in the query. Defaults to 20.0.
 
     Returns
     -------
@@ -388,37 +403,28 @@ def hybrid_search(
             return []
 
         def _collect_neighbours() -> list[dict]:
+            # get_neighbours() already retries transient Neo4j failures on
+            # its own (src/storage/graph.py); wrapping it in another
+            # _retry_with_backoff here would stack a second retry budget on
+            # top of that one and bust the 30s per-arm budget enforced by
+            # the `future.result(timeout=30)` below. A bare call has no
+            # bound at all though, so it's wrapped in `_run_with_timeout`
+            # with a deadline shared across every entity in this query -
+            # a per-call timeout would let the total time grow with the
+            # number of entities extracted from the query.
             results: list[dict] = []
+            deadline = time.monotonic() + graph_timeout
             for name in entity_names:
-                def _get_neighbours_call() -> Any:
-                    pool = ThreadPoolExecutor(max_workers=1)
-                    try:
-                        future = pool.submit(knowledge_graph.get_neighbours, name)
-                        try:
-                            return future.result(timeout=graph_timeout)
-                        except FuturesTimeoutError as exc:
-                            raise TimeoutError(
-                                f"get_neighbours({name!r}) timed out after {graph_timeout}s"
-                            ) from exc
-                    finally:
-                        pool.shutdown(wait=False)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"graph arm exceeded its {graph_timeout}s budget "
+                        f"before processing entity {name!r}"
+                    )
 
-                try:
-                    neighbours = _retry_with_backoff(
-                        _get_neighbours_call,
-                        max_retries=graph_max_retries,
-                        initial_delay=0.1,
-                        backoff_factor=2.0,
-                    )
-                except Exception as e:
-                    logger.warning(
-                        "get_neighbours(%r) failed after %d retries: %s; "
-                        "skipping this entity",
-                        name,
-                        graph_max_retries,
-                        str(e),
-                    )
-                    continue
+                neighbours = _run_with_timeout(
+                    lambda: knowledge_graph.get_neighbours(name), remaining
+                )
 
                 if neighbours is None:
                     logger.warning(
