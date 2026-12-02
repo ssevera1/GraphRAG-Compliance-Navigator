@@ -6,6 +6,8 @@ These tests mock the Neo4j driver so they run without a live database.
 from __future__ import annotations
 
 import logging
+import threading
+import time
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -669,3 +671,59 @@ class TestHybridArmFailureIsVisible:
         assert "vector arm of hybrid_search raised a timeout" in caplog.text
         assert "exceeded 30s timeout budget" not in caplog.text
         assert "embedding timed out after 10.0s" in caplog.text
+
+    def test_graph_timeout_does_not_leave_a_non_daemon_thread(self):
+        """A get_neighbours() call that never returns must not be left running
+        on a non-daemon thread. ThreadPoolExecutor workers are non-daemon and
+        get joined by an atexit hook, so a hung call wrapped that way would
+        hang interpreter shutdown even after hybrid_search itself returns.
+        """
+        vs = _build_vector_store()
+        kg = MagicMock(spec=KnowledgeGraph)
+        kg.get_neighbours = lambda name: threading.Event().wait()
+
+        before = set(threading.enumerate())
+        start = time.monotonic()
+        result = hybrid_search(
+            query="What clauses violate GDPR?",
+            vector_store=vs,
+            knowledge_graph=kg,
+            graph_timeout=0.2,
+        )
+        elapsed = time.monotonic() - start
+
+        assert elapsed < 5, "a hung get_neighbours call must not block hybrid_search"
+        assert result.graph_results == []
+
+        leaked = set(threading.enumerate()) - before
+        assert leaked, "expected the hung get_neighbours call to leave a thread behind"
+        assert all(t.daemon for t in leaked), (
+            "a leaked worker thread must be a daemon thread, or it blocks "
+            "interpreter shutdown forever once it never returns"
+        )
+
+    def test_graph_timeout_is_a_shared_budget_not_per_entity(self):
+        """graph_timeout must bound the whole graph arm, not each
+        get_neighbours call individually - a per-call timeout lets the
+        worst case grow with the number of entities extracted from the
+        query instead of staying fixed.
+        """
+        vs = _build_vector_store()
+        kg = MagicMock(spec=KnowledgeGraph)
+        kg.get_neighbours = lambda name: (time.sleep(0.25), [])[1]
+
+        start = time.monotonic()
+        result = hybrid_search(
+            # Extracts two entity names: "What" and "GDPR".
+            query="What clauses violate GDPR?",
+            vector_store=vs,
+            knowledge_graph=kg,
+            graph_timeout=0.3,
+        )
+        elapsed = time.monotonic() - start
+
+        assert result.graph_results == []
+        assert elapsed < 0.42, (
+            "graph_timeout should bound the whole arm to ~0.3s; two "
+            "0.25s-per-entity calls bounded individually would take ~0.5s"
+        )
