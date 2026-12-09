@@ -370,8 +370,6 @@ def hybrid_search(
     knowledge_graph: KnowledgeGraph,
     top_k: int = 5,
     graph_timeout: float = 20.0,
-    graph_call_timeout: float = 5.0,
-    graph_call_max_retries: int = 2,
 ) -> HybridResult:
     """Run vector similarity and graph traversal **in parallel**.
 
@@ -389,12 +387,6 @@ def hybrid_search(
         Total time budget, in seconds, for collecting neighbours of every
         extracted entity name - not a per-call timeout, so it does not grow
         with the number of entities found in the query. Defaults to 20.0.
-    graph_call_timeout:
-        Individual timeout in seconds for each get_neighbours() call.
-        Defaults to 5.0.
-    graph_call_max_retries:
-        Maximum number of retries for each get_neighbours() call.
-        Defaults to 2.
 
     Returns
     -------
@@ -410,20 +402,16 @@ def hybrid_search(
         if not entity_names:
             return []
 
-        def _get_neighbours_with_retry(name: str, timeout: float) -> Any:
-            """Fetch neighbours for entity with retry and timeout."""
-            def _call_with_timeout() -> Any:
-                return _run_with_timeout(
-                    lambda: knowledge_graph.get_neighbours(name), timeout
-                )
-            return _retry_with_backoff(
-                _call_with_timeout,
-                max_retries=graph_call_max_retries,
-                initial_delay=0.1,
-                backoff_factor=2.0,
-            )
-
         def _collect_neighbours() -> list[dict]:
+            # get_neighbours() already retries transient Neo4j failures on
+            # its own (src/storage/graph.py); wrapping it in another
+            # _retry_with_backoff here would stack a second retry budget on
+            # top of that one and bust the 30s per-arm budget enforced by
+            # the `future.result(timeout=30)` below. A bare call has no
+            # bound at all though, so it's wrapped in `_run_with_timeout`
+            # with a deadline shared across every entity in this query -
+            # a per-call timeout would let the total time grow with the
+            # number of entities extracted from the query.
             results: list[dict] = []
             deadline = time.monotonic() + graph_timeout
             for name in entity_names:
@@ -434,18 +422,9 @@ def hybrid_search(
                         f"before processing entity {name!r}"
                     )
 
-                try:
-                    neighbours = _get_neighbours_with_retry(
-                        name, min(remaining, graph_call_timeout)
-                    )
-                except (TimeoutError, Exception) as e:
-                    logger.warning(
-                        "get_neighbours(%r) failed after retry attempts: %s; "
-                        "skipping this entity",
-                        name,
-                        str(e),
-                    )
-                    continue
+                neighbours = _run_with_timeout(
+                    lambda: knowledge_graph.get_neighbours(name), remaining
+                )
 
                 if neighbours is None:
                     logger.warning(
