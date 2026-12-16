@@ -370,7 +370,6 @@ def hybrid_search(
     knowledge_graph: KnowledgeGraph,
     top_k: int = 5,
     graph_timeout: float = 20.0,
-    graph_max_retries: int = 2,
 ) -> HybridResult:
     """Run vector similarity and graph traversal **in parallel**.
 
@@ -388,8 +387,6 @@ def hybrid_search(
         Total time budget, in seconds, for collecting neighbours of every
         extracted entity name - not a per-call timeout, so it does not grow
         with the number of entities found in the query. Defaults to 20.0.
-    graph_max_retries:
-        Maximum number of retries for get_neighbours calls. Defaults to 2.
 
     Returns
     -------
@@ -406,9 +403,15 @@ def hybrid_search(
             return []
 
         def _collect_neighbours() -> list[dict]:
-            # Wrap get_neighbours() with timeout and retry logic, mirroring
-            # the pattern used for vector embeddings: timeout bounds the call,
-            # retry with backoff handles transient failures.
+            # get_neighbours() already retries transient Neo4j failures on
+            # its own (src/storage/graph.py); wrapping it in another
+            # _retry_with_backoff here would stack a second retry budget on
+            # top of that one and bust the 30s per-arm budget enforced by
+            # the `future.result(timeout=30)` below. A bare call has no
+            # bound at all though, so it's wrapped in `_run_with_timeout`
+            # with a deadline shared across every entity in this query -
+            # a per-call timeout would let the total time grow with the
+            # number of entities extracted from the query.
             results: list[dict] = []
             deadline = time.monotonic() + graph_timeout
             for name in entity_names:
@@ -419,16 +422,8 @@ def hybrid_search(
                         f"before processing entity {name!r}"
                     )
 
-                def _call_with_timeout() -> list[dict]:
-                    return _run_with_timeout(
-                        lambda: knowledge_graph.get_neighbours(name), remaining
-                    )
-
-                neighbours = _retry_with_backoff(
-                    _call_with_timeout,
-                    max_retries=graph_max_retries,
-                    initial_delay=0.1,
-                    backoff_factor=2.0,
+                neighbours = _run_with_timeout(
+                    lambda: knowledge_graph.get_neighbours(name), remaining
                 )
 
                 if neighbours is None:
